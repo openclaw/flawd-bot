@@ -6,11 +6,13 @@ Command comments have their own concurrency group per comment. Issue and pull re
 
 ## Checks
 
-With Node.js 24 and npm installed:
+Run the checks with Node.js 24 and npm.
 
 ```sh
 npm ci --ignore-scripts
 npm test
 ```
 
-The tests parse the production workflow and evaluate its concurrency expressions with GitHub's expression evaluator against synthetic events. CI runs the same checks on pull requests and pushes to `main`; it does not dispatch ClawSweeper or use application credentials.
+Tests use GitHub's expression evaluator on synthetic events to check concurrency groups, cancellation, job eligibility and the supersession flag sent to the queue. CI runs these checks on pull requests and pushes to `main` without dispatching events or using application credentials.
+
+The [shared ClawSweeper dispatcher](https://github.com/openclaw/clawsweeper/blob/main/docs/target-dispatcher.md) owns the event payload and delivery protocol. Keep the canonical workflow filename for OIDC verification.

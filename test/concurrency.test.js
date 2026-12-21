@@ -5,85 +5,80 @@ import { Evaluator, Lexer, Parser, data } from '@actions/expressions';
 import { parse } from 'yaml';
 
 const workflow = parse(readFileSync(new URL('../.github/workflows/clawsweeper-dispatch.yml', import.meta.url), 'utf8'));
+const { concurrency } = workflow;
+const { dispatch } = workflow.jobs;
 
-function dictionary(value) {
-  if (typeof value === 'number') return new data.NumberData(value);
-  if (typeof value === 'string') return new data.StringData(value);
-  return new data.Dictionary(...Object.entries(value).map(([key, value]) => ({ key, value: dictionary(value) })));
-}
-
-function evaluate(source, github) {
-  const tokens = new Lexer(source).lex().tokens;
-  const expression = new Parser(tokens, ['github'], []).parse();
-  return new Evaluator(expression, dictionary({ github })).evaluate();
-}
-
-function context(event_name, action, { item = 3, comment = 100, actor = 'contributor', run = 10 } = {}) {
+function evaluateEvent(eventName, action, { item = 3, comment = 100, actor = 'contributor', run = 10 } = {}) {
   const event = { action };
-  if (event_name === 'pull_request_target') event.pull_request = { number: item };
-  if (event_name === 'issues' || event_name === 'issue_comment') event.issue = { number: item };
-  if (event_name === 'issue_comment') event.comment = { id: comment };
-  return { repository: 'example/flawd-bot', event_name, event, actor, run_id: run };
+  if (eventName === 'pull_request_target') event.pull_request = { number: item };
+  if (eventName === 'issues' || eventName === 'issue_comment') event.issue = { number: item };
+  if (eventName === 'issue_comment') event.comment = { id: comment };
+  const github = { repository: 'example/flawd-bot', event_name: eventName, event, actor, run_id: run };
+  const context = JSON.parse(JSON.stringify({ github }), data.reviver);
+
+  function render(source) {
+    return source.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => {
+      const tokens = new Lexer(expression).lex().tokens;
+      return new Evaluator(new Parser(tokens, ['github'], []).parse(), context).evaluate().coerceString();
+    });
+  }
+
+  return {
+    group: render(concurrency.group).toLowerCase(),
+    cancel: render(concurrency['cancel-in-progress']),
+    eligible: render(dispatch.if),
+    supersedes: render(dispatch.env.SUPERSEDES_IN_PROGRESS),
+  };
 }
 
-function group(github) {
-  return workflow.concurrency.group.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => evaluate(expression, github).coerceString()).toLowerCase();
-}
+const command = evaluateEvent('issue_comment', 'created');
 
-function cancels(github) {
-  return evaluate(workflow.concurrency['cancel-in-progress'].slice(3, -2), github).value;
-}
+test('distinct commands stay independent, while an edit supersedes its own command', () => {
+  const edit = evaluateEvent('issue_comment', 'edited');
+  assert.notEqual(command.group, evaluateEvent('issue_comment', 'created', { comment: 101 }).group);
+  assert.equal(command.group, edit.group);
+  assert.equal(command.cancel, 'false');
+  assert.equal(edit.cancel, 'true');
+  assert.equal(command.eligible, 'true');
+  assert.equal(edit.eligible, 'true');
+});
 
-test('item updates cannot cancel command comments on the same item', () => {
-  const command = context('issue_comment', 'created');
-  for (const event of ['issues', 'pull_request_target']) {
-    for (const action of ['edited', 'synchronize', 'ready_for_review']) {
-      const update = context(event, action);
-      assert.equal(cancels(update), true);
-      assert.notEqual(group(command), group(update), `${event}/${action}`);
+for (const [event, revisions] of Object.entries({
+  issues: ['edited'],
+  pull_request_target: ['edited', 'synchronize', 'ready_for_review'],
+})) {
+  test(`${event} limits cancellation to revisions on the same item`, () => {
+    for (const revision of revisions) assert.ok(workflow.on[event].types.includes(revision), revision);
+    const initial = evaluateEvent(event, 'opened');
+    for (const action of workflow.on[event].types) {
+      const update = evaluateEvent(event, action, { run: 11 });
+      assert.equal(update.group, initial.group, action);
+      assert.notEqual(update.group, command.group, action);
+      assert.notEqual(update.group, evaluateEvent(event, action, { item: 4 }).group, action);
+      assert.equal(update.eligible, 'true', action);
+      assert.equal(update.cancel, String(revisions.includes(action)), action);
+      assert.equal(update.supersedes, update.cancel, action);
     }
-  }
-});
+  });
 
-test('distinct commands stay independent, while editing a command supersedes itself', () => {
-  const command = context('issue_comment', 'created');
-  const edit = context('issue_comment', 'edited');
-  assert.notEqual(group(command), group(context('issue_comment', 'created', { comment: 101 })));
-  assert.equal(group(command), group(edit));
-  assert.equal(cancels(command), false);
-  assert.equal(cancels(edit), true);
-});
-
-test('new revisions still supersede earlier item updates', () => {
-  for (const event of ['issues', 'pull_request_target']) {
-    const first = context(event, 'opened');
-    assert.equal(group(first), group(context(event, 'edited', { run: 11 })));
-    assert.notEqual(group(first), group(context(event, 'edited', { item: 4 })));
-  }
-  const initial = context('pull_request_target', 'opened');
-  for (const action of ['synchronize', 'ready_for_review']) {
-    const next = context('pull_request_target', action);
-    assert.equal(group(initial), group(next));
-    assert.equal(cancels(next), true);
-  }
-});
-
-test('skipped bot label events cannot displace pending human dispatches', () => {
-  for (const event of ['issues', 'pull_request_target']) {
+  test(`${event} isolates skipped bot labels from human dispatches`, () => {
+    const actor = 'automation[bot]';
     for (const action of ['labeled', 'unlabeled']) {
-      const bot = context(event, action, { actor: 'automation[bot]' });
-      assert.notEqual(group(bot), group(context(event, action)));
-      assert.notEqual(group(bot), group(context('issue_comment', 'created')));
-      assert.equal(cancels(bot), false);
+      const bot = evaluateEvent(event, action, { actor });
+      assert.equal(bot.eligible, 'false');
+      assert.equal(bot.cancel, 'false');
+      assert.notEqual(bot.group, evaluateEvent(event, action).group);
+      assert.notEqual(bot.group, command.group);
     }
-    assert.equal(group(context(event, 'edited', { actor: 'automation[bot]' })), group(context(event, 'edited')));
-  }
-});
+    assert.deepEqual(evaluateEvent(event, 'edited', { actor }), evaluateEvent(event, 'edited'));
+  });
+}
 
 test('issue and pull request event types do not collide', () => {
-  assert.notEqual(group(context('issues', 'edited')), group(context('pull_request_target', 'edited')));
+  assert.notEqual(evaluateEvent('issues', 'edited').group, evaluateEvent('pull_request_target', 'edited').group);
 });
 
 test('events without an item fall back to their run id', () => {
-  assert.notEqual(group(context('workflow_dispatch', '', { run: 10 })), group(context('workflow_dispatch', '', { run: 11 })));
+  const first = evaluateEvent('workflow_dispatch', '', { run: 10 });
+  assert.notEqual(first.group, evaluateEvent('workflow_dispatch', '', { run: 11 }).group);
 });
